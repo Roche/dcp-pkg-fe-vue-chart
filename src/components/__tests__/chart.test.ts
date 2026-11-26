@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { enableAutoUnmount, mount } from '@vue/test-utils';
-import { nextTick, reactive } from 'vue';
+import { isProxy, nextTick, reactive } from 'vue';
 
 enableAutoUnmount(afterEach);
 
@@ -648,5 +648,157 @@ describe('Chart.vue', () => {
     expect(deselectSpy).toHaveBeenCalledTimes(1);
 
     deselectSpy.mockRestore();
+  });
+
+  describe('interaction mode from layout', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it('uses layout.interactionMode when the interactionMode prop is not set', () => {
+      const setConfigSpy = vi.spyOn(ChartService.prototype, 'setConfig');
+
+      mount(DcpChart, {
+        props: { data: [], layout: { width: 500, height: 500, interactionMode: InteractionMode.Zoom } as any }
+      });
+
+      expect(setConfigSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+        layout: expect.objectContaining({ interactionMode: InteractionMode.Zoom })
+      }));
+    });
+
+    it('lets the interactionMode prop win over layout.interactionMode', () => {
+      const setConfigSpy = vi.spyOn(ChartService.prototype, 'setConfig');
+
+      mount(DcpChart, {
+        props: {
+          data: [],
+          layout: { width: 500, height: 500, interactionMode: InteractionMode.Zoom } as any,
+          interactionMode: InteractionMode.Pan
+        }
+      });
+
+      expect(setConfigSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+        layout: expect.objectContaining({ interactionMode: InteractionMode.Pan })
+      }));
+    });
+
+    it('applies a later layout.interactionMode change', async () => {
+      vi.useFakeTimers();
+      const setConfigSpy = vi.spyOn(ChartService.prototype, 'setConfig');
+      const wrapper = mount(DcpChart, {
+        props: { data: [], layout: { width: 500, height: 500 } }
+      });
+
+      await wrapper.setProps({ layout: { width: 500, height: 500, interactionMode: InteractionMode.Zoom } as any });
+      vi.advanceTimersByTime(300);
+
+      expect(setConfigSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+        layout: expect.objectContaining({ interactionMode: InteractionMode.Zoom })
+      }));
+    });
+  });
+
+  it('announces the default loading placeholder to assistive technology', () => {
+    const wrapper = mount(ChartPlaceholder);
+
+    expect(wrapper.find('[role="status"]').exists()).toBe(true);
+    expect(wrapper.find('[role="status"]').attributes('aria-live')).toBe('polite');
+  });
+
+  describe('update performance', () => {
+    const layout = { width: 600, height: 400 };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.spyOn(ChartService.prototype, 'setConfig');
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    const lastConfig = () => vi.mocked(ChartService.prototype.setConfig).mock.lastCall![0] as any;
+
+    it('does not hand Vue proxies to the chart service, also for plain series built from reactive data', async () => {
+      const store = reactive({ labels: [1, 2, 3], values: [4, 5, 6] });
+      const wrapper = mount(DcpChart, { props: { data: reactive([{ x: [1], y: [2] }]), layout } });
+      expect(isProxy(lastConfig().data[0])).toBe(false);
+      expect(isProxy(lastConfig().data[0].x)).toBe(false);
+
+      await wrapper.setProps({ data: [{ x: store.labels, y: store.values }] });
+      expect(isProxy(lastConfig().data[0].x)).toBe(false);
+      expect(isProxy(lastConfig().data[0].y)).toBe(false);
+      expect(lastConfig().data[0].y).toEqual([4, 5, 6]);
+    });
+
+    it('ignores in-place data mutations until refresh() is called', async () => {
+      const data = reactive([{ x: [1, 2], y: [3, 4] }]);
+      const wrapper = mount(DcpChart, { props: { data, layout } });
+      expect(ChartService.prototype.setConfig).toHaveBeenCalledTimes(1);
+
+      data[0].x.push(3);
+      data[0].y.push(5);
+      await nextTick();
+      expect(ChartService.prototype.setConfig).toHaveBeenCalledTimes(1);
+
+      wrapper.vm.refresh();
+      expect(ChartService.prototype.setConfig).toHaveBeenCalledTimes(2);
+      expect(lastConfig().data[0]).toEqual(expect.objectContaining({ x: [1, 2, 3], y: [3, 4, 5] }));
+    });
+
+    it('renders once when data, axes, shapes and annotations change in the same tick', async () => {
+      const wrapper = mount(DcpChart, { props: { data: [], layout } });
+
+      await wrapper.setProps({
+        data: [{ x: [1], y: [2] }],
+        axes: [{ id: 'y', position: 'left' }],
+        shapes: [{ type: 'line', x0: 0, y0: 0, x1: 1, y1: 1 }],
+        annotations: [{ text: 'A', x: 1, y: 2 }]
+      } as any);
+
+      expect(ChartService.prototype.setConfig).toHaveBeenCalledTimes(2);
+      expect(lastConfig()).toEqual(expect.objectContaining({
+        data: [expect.objectContaining({ x: [1], y: [2] })],
+        axes: [{ id: 'y', position: 'left' }],
+        annotations: [{ text: 'A', x: 1, y: 2 }]
+      }));
+    });
+
+    it('does not re-render for a new options object with the same value (inline literal)', async () => {
+      const wrapper = mount(DcpChart, { props: { data: [], layout, options: { showTips: false } } });
+
+      await wrapper.setProps({ options: { showTips: false } });
+      await wrapper.setProps({ axes: [] });
+      expect(ChartService.prototype.setConfig).toHaveBeenCalledTimes(1);
+
+      await wrapper.setProps({ options: { showTips: true } });
+      expect(ChartService.prototype.setConfig).toHaveBeenCalledTimes(2);
+    });
+
+    it('folds a pending resize into a data render instead of rendering twice', async () => {
+      const wrapper = mount(DcpChart, { props: { data: [], layout } });
+
+      await wrapper.setProps({ layout: { width: 800, height: 500 } });
+      await wrapper.setProps({ data: [{ x: [1], y: [2] }] });
+      expect(ChartService.prototype.setConfig).toHaveBeenCalledTimes(2);
+      expect(lastConfig().layout).toEqual(expect.objectContaining({ width: 800, height: 500 }));
+
+      vi.advanceTimersByTime(300);
+      expect(ChartService.prototype.setConfig).toHaveBeenCalledTimes(2);
+    });
+
+    it('still re-renders for in-place changes of small props such as shapes', async () => {
+      const shapes = reactive<any[]>([{ type: 'line', x0: 0, y0: 0, x1: 1, y1: 1 }]);
+      mount(DcpChart, { props: { data: [], layout, shapes } });
+
+      shapes.push({ type: 'line', x0: 1, y0: 1, x1: 2, y1: 2 });
+      await nextTick();
+      await Promise.resolve();
+      expect(ChartService.prototype.setConfig).toHaveBeenCalledTimes(2);
+      expect(lastConfig().shapes).toHaveLength(2);
+    });
   });
 });
